@@ -1,0 +1,193 @@
+name: Rebase onto upstream main
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebase-upstream
+  cancel-in-progress: false
+
+env:
+  BRANCH: claude
+  UPSTREAM_URL: https://github.com/openai/plugins.git
+  UPSTREAM_BRANCH: main
+  OFFICIAL_MARKETPLACE_URL: https://github.com/anthropics/claude-plugins-official.git
+  MARKETPLACE: .claude-plugin/marketplace.json
+
+jobs:
+  rebase:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      # GITHUB_TOKEN cannot push commits that add or modify .github/workflows/*,
+      # and every rebase rewrites the commit that adds this file.
+      - name: Check required secrets
+        env:
+          REBASE_TOKEN: ${{ secrets.REBASE_TOKEN }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          missing=()
+          [[ -n "$REBASE_TOKEN" ]] || missing+=(REBASE_TOKEN)
+          [[ -n "$GPG_PRIVATE_KEY" ]] || missing+=(GPG_PRIVATE_KEY)
+          [[ -n "$GPG_PASSPHRASE" ]] || missing+=(GPG_PASSPHRASE)
+          if (( ${#missing[@]} )); then
+            echo "::error::missing repository secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.REBASE_TOKEN }}
+
+      - name: Fetch upstream
+        id: state
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          old="$(git rev-parse HEAD)"
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD \
+            && [[ -z "$(git rev-list --merges "upstream/$UPSTREAM_BRANCH..HEAD")" ]]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "\`$BRANCH\` is already linear on top of \`upstream/$UPSTREAM_BRANCH\`; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Unconditional: the regeneration below can need a signed commit even
+      # when upstream has not moved, because the official marketplace it reads
+      # categories and descriptions from changes on its own schedule.
+      - name: Import GPG key
+        uses: crazy-max/ghaction-import-gpg@v7
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          trust_level: 5
+          git_user_signingkey: true
+          git_commit_gpgsign: true
+          git_committer_name: Koichi Shiraishi
+          git_committer_email: zchee.io@gmail.com
+
+      - name: Rebase
+        if: steps.state.outputs.needed == 'true'
+        run: |
+          base="upstream/$UPSTREAM_BRANCH"
+          if ! git rebase --gpg-sign "$base"; then
+            {
+              echo "## Rebase of \`$BRANCH\` onto \`$base\` stopped on a conflict"
+              echo
+              echo "Commit: \`$(git log -1 --format='%h %s' REBASE_HEAD)\`"
+              echo
+              echo "Conflicting paths:"
+              echo
+              git diff --name-only --diff-filter=U | while read -r path; do echo "- \`$path\`"; done
+              echo
+              echo "Resolve locally with \`git rebase --gpg-sign upstream/$UPSTREAM_BRANCH\` and force-push."
+            } >> "$GITHUB_STEP_SUMMARY"
+            git rebase --abort
+            echo "::error::rebase onto $base stopped on a conflict; see the job summary"
+            exit 1
+          fi
+
+      # setup-uv publishes only full-version tags (no floating v10), so a
+      # major-only pin does not resolve. Move to @v10 if upstream starts
+      # publishing major tags again.
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      # The generator takes categories and remote-entry prose from the official
+      # Claude Code marketplace; without it every category would fall back to
+      # the coarse Codex mapping. The clone stays outside the work tree so it
+      # can never be staged.
+      - name: Regenerate the Claude Code marketplace
+        id: regen
+        env:
+          OLD: ${{ steps.state.outputs.old }}
+        run: |
+          base="upstream/$UPSTREAM_BRANCH"
+          official="$RUNNER_TEMP/claude-plugins-official"
+          git clone --quiet --depth 1 "$OFFICIAL_MARKETPLACE_URL" "$official"
+
+          # origin is the fork here, so homepages synthesized from the origin
+          # remote would point at it; pin them to the upstream tree instead.
+          .github/scripts/generate-claude-marketplace.py \
+            --repo . \
+            --official "$official/.claude-plugin/marketplace.json" \
+            --tree-url "${UPSTREAM_URL%.git}/tree/$UPSTREAM_BRANCH"
+
+          if ! git diff --quiet -- "$MARKETPLACE"; then
+            # Fold the change into the commit that adds the file, so the branch
+            # stays one commit per purpose on top of upstream rather than
+            # growing a regeneration commit every hour.
+            target="$(git log --format=%H --diff-filter=A "$base..HEAD" -- "$MARKETPLACE" | tail -n 1)"
+            if [[ -z "$target" ]]; then
+              echo "::error::no commit in $base..HEAD adds $MARKETPLACE to fold the regeneration into"
+              exit 1
+            fi
+            git add -- "$MARKETPLACE"
+            git commit --quiet --gpg-sign --fixup="$target"
+            GIT_SEQUENCE_EDITOR=: git rebase --quiet --interactive --autosquash --gpg-sign "$base"
+            {
+              echo "## Regenerated \`$MARKETPLACE\`"
+              echo
+              echo "Official marketplace: \`$(git -C "$official" rev-parse --short HEAD)\`"
+              echo
+              echo '```diff'
+              git diff --stat "$OLD" HEAD -- "$MARKETPLACE"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "$(git rev-parse HEAD)" == "$OLD" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.regen.outputs.changed == 'true'
+        with:
+          node-version: lts/*
+
+      # The published JSON Schema the generator checks against trails the CLI,
+      # so the CLI's own strict validator is the gate before anything is pushed.
+      - name: Validate with Claude Code
+        if: steps.regen.outputs.changed == 'true'
+        run: |
+          export CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude-config"
+          mkdir -p "$CLAUDE_CONFIG_DIR"
+          npx --yes @anthropic-ai/claude-code@latest plugin validate --strict .
+
+      - name: Check signatures
+        if: steps.regen.outputs.changed == 'true'
+        run: |
+          base="upstream/$UPSTREAM_BRANCH"
+          unsigned="$(git log --format='%h %G? %s' "$base..HEAD" | awk '$2 !~ /^[GU]$/')"
+          if [[ -n "$unsigned" ]]; then
+            echo "::error::commits without a good signature:"
+            echo "$unsigned"
+            exit 1
+          fi
+
+          {
+            echo "## \`$BRANCH\` on \`$base\` ($(git rev-parse --short "$base"))"
+            echo
+            echo '```'
+            git log --format='%h %G? %s' "$base..HEAD"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push
+        if: steps.regen.outputs.changed == 'true'
+        env:
+          OLD: ${{ steps.state.outputs.old }}
+        run: git push --force-with-lease="refs/heads/$BRANCH:$OLD" origin "HEAD:refs/heads/$BRANCH"
